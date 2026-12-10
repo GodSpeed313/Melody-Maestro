@@ -176,11 +176,47 @@ def test_no_message_content_in_log_or_user_text(secret):
         assert out == A.USER_ERROR_MESSAGE
 
 
-@pytest.mark.parametrize("code", ["has spaces gsk_abcdefghijklmnop1234", "x" * 200, "UPPER_CASE_KEY", 42, None, ""])
-def test_free_text_or_odd_codes_are_dropped(code):
+@pytest.mark.parametrize("code", [
+    "has spaces gsk_abcdefghijklmnop1234",
+    "x" * 200,
+    "UPPER_CASE_KEY",
+    "gsk_abcdefghijklmnop1234",            # a lowercase secret that looks like a code
+    "sk_live_abcdefghijklmnopqrst",
+    "my_private_lyric_line",
+    42,
+    ["model_decommissioned"],
+    {"code": "model_decommissioned"},
+])
+def test_unrecognized_codes_become_unknown(code):
+    exc = RuntimeError("boom")
+    exc.code = code
+    assert A.describe_error(exc)["provider_code"] == A.UNKNOWN_CODE
+    _, line = capture(lambda: A.log_ai_error("midi_advice", GROQ, exc))
+    assert "provider_code=unknown" in line
+    if isinstance(code, str):
+        assert code not in line
+
+
+@pytest.mark.parametrize("code", [None, ""])
+def test_absent_code_is_none(code):
     exc = RuntimeError("boom")
     exc.code = code
     assert A.describe_error(exc)["provider_code"] is None
+
+
+@pytest.mark.parametrize("code", sorted(A.KNOWN_PROVIDER_CODES))
+def test_every_allowlisted_code_is_logged(code):
+    exc = RuntimeError("boom")
+    exc.code = code
+    assert A.describe_error(exc)["provider_code"] == code
+
+
+@pytest.mark.parametrize("finish", [["length"], {"length": 1}, b"length", 7, None, "LENGTH", "length gsk_x"])
+def test_malformed_finish_reason_is_none_without_raising(finish):
+    exc = RuntimeError("boom")
+    exc.finish_reason = finish
+    assert A.describe_error(exc)["finish_reason"] is None
+    capture(lambda: A.log_ai_error("midi_advice", GROQ, exc))   # must not raise
 
 
 def test_code_read_from_body_when_attribute_missing():

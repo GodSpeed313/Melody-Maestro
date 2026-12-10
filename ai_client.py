@@ -10,7 +10,7 @@ No Streamlit imports, so everything here is unit-testable with a mocked client.
   excluded from the response, and extra completion budget so reasoning cannot
   crowd out the answer.
 - Errors are logged as controlled fields only: task, provider, model, exception class,
-  HTTP status, a provider error code that passes a strict format check, and finish reason.
+  HTTP status, a provider error code from a fixed allowlist ("unknown" otherwise), and finish reason.
   Raw exception messages are never logged or shown, so keys, headers and private
   content inside them cannot leak, whatever their format.
 """
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sys
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -114,23 +113,44 @@ def chat(client, messages: list[dict], max_tokens: int, temperature: float, task
 
 USER_ERROR_MESSAGE = "The AI service is temporarily unavailable. Please try again in a moment."
 
-# A provider error code is logged only if it looks like a code ("model_decommissioned",
-# "rate_limit_exceeded"), never free text that could carry a secret or private content.
-_CODE_RE = re.compile(r"[a-z][a-z0-9_]{1,47}")
-_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call"}
+# Provider error codes that may appear in logs. Anything else, including a value that
+# merely looks like a code, is logged as "unknown", so free text can never get through.
+KNOWN_PROVIDER_CODES = frozenset({
+    "invalid_api_key",
+    "model_decommissioned",
+    "model_not_found",
+    "model_not_active",
+    "rate_limit_exceeded",
+    "insufficient_quota",
+    "context_length_exceeded",
+    "request_too_large",
+    "invalid_request_error",
+    "json_validate_failed",
+    "service_unavailable",
+    "server_error",
+    "organization_restricted",
+    "permission_denied",
+})
+UNKNOWN_CODE = "unknown"
+_FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
 
 
 def _provider_code(exc: BaseException) -> str | None:
+    """A recognized provider code, "unknown" if a code is present but not recognized, else None."""
     candidates = [getattr(exc, "code", None)]
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
         err = body.get("error", body)
         if isinstance(err, dict):
             candidates.append(err.get("code"))
+    present = False
     for c in candidates:
-        if isinstance(c, str) and _CODE_RE.fullmatch(c):
+        if c is None or c == "":
+            continue
+        present = True
+        if isinstance(c, str) and c in KNOWN_PROVIDER_CODES:
             return c
-    return None
+    return UNKNOWN_CODE if present else None
 
 
 def describe_error(exc: BaseException) -> dict:
@@ -141,7 +161,7 @@ def describe_error(exc: BaseException) -> dict:
         "error_class": type(exc).__name__,
         "http_status": status if isinstance(status, int) and not isinstance(status, bool) else None,
         "provider_code": _provider_code(exc),
-        "finish_reason": finish if finish in _FINISH_REASONS else None,
+        "finish_reason": finish if isinstance(finish, str) and finish in _FINISH_REASONS else None,
     }
 
 
