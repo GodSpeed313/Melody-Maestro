@@ -752,6 +752,15 @@ def get_openai_client():
     st.stop()
 
 
+GROQ_MODEL = "llama-3.3-70b-versatile"
+OPENAI_MODEL = "gpt-4o"
+
+
+def _model_for(client: OpenAI) -> str:
+    """Pick the model that matches the client's provider (Groq default, OpenAI fallback)."""
+    return GROQ_MODEL if "groq.com" in str(client.base_url) else OPENAI_MODEL
+
+
 # ── Audio analysis ──────────────────────────────────────────────────────────────
 def analyze_audio(file_bytes: bytes, filename: str):
     suffix = ".wav" if filename.lower().endswith(".wav") else ".mp3"
@@ -759,8 +768,10 @@ def analyze_audio(file_bytes: bytes, filename: str):
         tmp.write(file_bytes)
         tmp_path = tmp.name
 
-    y, sr = librosa.load(tmp_path, sr=None, mono=True)
-    os.unlink(tmp_path)
+    try:
+        y, sr = librosa.load(tmp_path, sr=None, mono=True)
+    finally:
+        os.unlink(tmp_path)
 
     # BPM
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
@@ -809,8 +820,10 @@ def analyze_midi(file_bytes: bytes):
         tmp.write(file_bytes)
         tmp_path = tmp.name
 
-    midi = pretty_midi.PrettyMIDI(tmp_path)
-    os.unlink(tmp_path)
+    try:
+        midi = pretty_midi.PrettyMIDI(tmp_path)
+    finally:
+        os.unlink(tmp_path)
 
     # Tempo — use the first tempo change if available
     tempo_change_times, tempos = midi.get_tempo_changes()
@@ -835,7 +848,9 @@ def analyze_midi(file_bytes: bytes):
             "is_drum": inst.is_drum,
             "note_count": note_count,
         })
-        all_pitches.extend(n.pitch for n in inst.notes)
+        # Drum-track note numbers name drum sounds, not pitches — keep them out of the range
+        if not inst.is_drum:
+            all_pitches.extend(n.pitch for n in inst.notes)
 
     # Pitch range across all instruments
     pitch_min = int(min(all_pitches)) if all_pitches else 0
@@ -892,7 +907,7 @@ def get_advice(bpm: float, key: str, client: OpenAI, genre: str = "Rap", resolve
         "<specific mix advice for the BPM/key>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -970,7 +985,7 @@ def get_beat_grade(bpm: float, key: str, metrics: dict, client: OpenAI, genre: s
     )
 
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -1084,7 +1099,7 @@ def get_midi_advice(midi_data: dict, client: OpenAI, genre: str = "Rap", resolve
         "<specific mix advice for the BPM/key/instruments>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -1128,7 +1143,7 @@ def chat_with_architect(user_message: str, client: OpenAI):
     messages.append({"role": "user", "content": user_message})
 
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=messages,
         max_tokens=600,
