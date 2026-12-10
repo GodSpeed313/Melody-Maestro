@@ -12,6 +12,6 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install test dependencies
-        run: pip install pretty-midi numpy pytest
+        run: pip install pretty-midi numpy pytest openai
       - name: Run tests
         run: pytest -q

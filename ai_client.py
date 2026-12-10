@@ -9,8 +9,10 @@ No Streamlit imports, so everything here is unit-testable with a mocked client.
 - GPT-OSS models are reasoning models: they get a reasoning effort, reasoning text
   excluded from the response, and extra completion budget so reasoning cannot
   crowd out the answer.
-- Errors are logged sanitized: exception type and message, with anything that looks
-  like a key or bearer token redacted. Keys and headers are never logged.
+- Errors are logged as controlled fields only: task, provider, model, exception class,
+  HTTP status, a provider error code that passes a strict format check, and finish reason.
+  Raw exception messages are never logged or shown, so keys, headers and private
+  content inside them cannot leak, whatever their format.
 """
 
 from __future__ import annotations
@@ -47,6 +49,10 @@ log = get_logger("melody_maestro.ai")
 
 class EmptyAIResponse(RuntimeError):
     """The provider answered but returned no usable text."""
+
+    def __init__(self, task: str, finish_reason: str | None):
+        super().__init__(f"{task}: empty response")
+        self.finish_reason = finish_reason
 
 
 # ── Provider and model ───────────────────────────────────────────────────────
@@ -100,35 +106,53 @@ def chat(client, messages: list[dict], max_tokens: int, temperature: float, task
     choice = response.choices[0]
     text = (choice.message.content or "").strip()
     if not text:
-        raise EmptyAIResponse(
-            f"{task}: empty response from {kwargs['model']} "
-            f"(finish_reason={getattr(choice, 'finish_reason', None)})"
-        )
+        raise EmptyAIResponse(task, getattr(choice, "finish_reason", None))
     return text
 
 
-# ── Sanitized errors ─────────────────────────────────────────────────────────
+# ── Controlled error diagnostics ─────────────────────────────────────────────
 
-_SECRET_PATTERNS = [
-    re.compile(r"\b(gsk|sk|sk-proj|sk-ant)[-_][A-Za-z0-9_\-]{8,}"),     # provider API keys
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"),                  # bearer tokens
-    re.compile(r"(?i)(authorization|api[-_ ]?key)\s*[:=]\s*\S+"),       # header / key assignments
-]
+USER_ERROR_MESSAGE = "The AI service is temporarily unavailable. Please try again in a moment."
+
+# A provider error code is logged only if it looks like a code ("model_decommissioned",
+# "rate_limit_exceeded"), never free text that could carry a secret or private content.
+_CODE_RE = re.compile(r"[a-z][a-z0-9_]{1,47}")
+_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call"}
 
 
-def sanitize_error(exc: BaseException, limit: int = 300) -> str:
-    """'TypeName: message' with anything key-like redacted, trimmed to `limit` characters."""
-    text = f"{type(exc).__name__}: {exc}"
-    for pat in _SECRET_PATTERNS:
-        text = pat.sub("[REDACTED]", text)
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def _provider_code(exc: BaseException) -> str | None:
+    candidates = [getattr(exc, "code", None)]
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict):
+            candidates.append(err.get("code"))
+    for c in candidates:
+        if isinstance(c, str) and _CODE_RE.fullmatch(c):
+            return c
+    return None
+
+
+def describe_error(exc: BaseException) -> dict:
+    """Controlled diagnostic fields for one failure. Never includes the exception message."""
+    status = getattr(exc, "status_code", None)
+    finish = getattr(exc, "finish_reason", None)
+    return {
+        "error_class": type(exc).__name__,
+        "http_status": status if isinstance(status, int) and not isinstance(status, bool) else None,
+        "provider_code": _provider_code(exc),
+        "finish_reason": finish if finish in _FINISH_REASONS else None,
+    }
 
 
 def log_ai_error(task: str, client, exc: BaseException) -> str:
-    """Log one AI failure without secrets; returns the sanitized message."""
+    """Log one AI failure as controlled fields; returns the generic user-facing message."""
     provider = "groq" if is_groq(client) else ("openai" if client is not None else "none")
     model = model_for(client) if client is not None else "-"
-    msg = sanitize_error(exc)
-    log.warning("AI call failed: task=%s provider=%s model=%s error=%s", task, provider, model, msg)
-    return msg
+    d = describe_error(exc)
+    log.warning(
+        "AI call failed: task=%s provider=%s model=%s error_class=%s http_status=%s "
+        "provider_code=%s finish_reason=%s",
+        task, provider, model, d["error_class"], d["http_status"], d["provider_code"], d["finish_reason"],
+    )
+    return USER_ERROR_MESSAGE

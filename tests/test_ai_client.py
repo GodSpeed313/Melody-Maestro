@@ -114,8 +114,9 @@ def test_chat_sends_provider_params_and_strips_text():
 @pytest.mark.parametrize("content", ["", "   ", None])
 def test_empty_answer_raises_with_finish_reason(content):
     c = FakeClient(GROQ.base_url, content=content, finish_reason="length")
-    with pytest.raises(A.EmptyAIResponse, match="finish_reason=length"):
+    with pytest.raises(A.EmptyAIResponse) as info:
         A.chat(c, MSGS, max_tokens=700, temperature=0.8, task="midi_advice")
+    assert info.value.finish_reason == "length"
 
 
 def test_provider_errors_propagate():
@@ -124,44 +125,98 @@ def test_provider_errors_propagate():
         A.chat(c, MSGS, max_tokens=600, temperature=0.8)
 
 
-# ── Sanitized errors ──
+# ── Controlled error diagnostics: no message content ever reaches logs or UI ──
 
-@pytest.mark.parametrize("secret", [
+import httpx
+import openai
+
+# Secrets and private content in formats the code has no pattern for
+PRIVATE = [
     "gsk_abcdefghijklmnop1234",
-    "sk-proj-abcdefghijklmnop1234",
-    "Bearer abcdefghijklmnop.1234",
-    "Authorization: gsk_zzzzzzzzzzzzzz",
-    "api_key=supersecretvalue123",
-])
-def test_sanitize_redacts_secrets(secret):
-    out = A.sanitize_error(RuntimeError(f"401 Invalid key {secret} for request"))
-    assert out.startswith("RuntimeError: ")
-    assert "REDACTED" in out
-    for fragment in ("abcdefghijklmnop", "zzzzzzzzzzzzzz", "supersecretvalue"):
-        assert fragment not in out
+    "xai-Q2hhbmdlTWVQbGVhc2U5OTk5",
+    "AKIAIOSFODNN7EXAMPLE",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJrZXZpbiJ9.c2lnbmF0dXJl",
+    "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+    "hunter2-not-a-known-format-Zx9",
+    "my unreleased verse about the east side",
+]
 
 
-def test_sanitize_keeps_useful_detail_and_trims():
-    msg = A.sanitize_error(ValueError("The model `llama-3.3-70b-versatile` has been decommissioned"))
-    assert "decommissioned" in msg and "llama-3.3-70b-versatile" in msg
-    assert len(A.sanitize_error(RuntimeError("x" * 1000))) <= 300
+def status_error(status, code, message):
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    body = {"error": {"message": message, "type": "invalid_request_error", "code": code}}
+    return openai.APIStatusError(message, response=httpx.Response(status, request=req, json=body), body=body)
 
 
-def test_log_ai_error_logs_task_provider_model_without_secrets():
+def capture(fn):
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     A.log.addHandler(handler)
     try:
-        out = A.log_ai_error("midi_advice", GROQ, RuntimeError("bad key gsk_abcdefghijklmnop1234"))
+        out = fn()
     finally:
         A.log.removeHandler(handler)
-    line = stream.getvalue()
-    assert "task=midi_advice" in line and "provider=groq" in line and "model=openai/gpt-oss-120b" in line
-    assert "gsk_abcdefghijklmnop1234" not in line and "gsk_abcdefghijklmnop1234" not in out
+    return out, stream.getvalue()
+
+
+def test_real_provider_error_gives_controlled_fields():
+    exc = status_error(400, "model_decommissioned",
+                       "The model `llama-3.3-70b-versatile` has been decommissioned. key gsk_abcdefghijklmnop1234")
+    assert A.describe_error(exc) == {"error_class": "APIStatusError", "http_status": 400,
+                                     "provider_code": "model_decommissioned", "finish_reason": None}
+
+
+@pytest.mark.parametrize("secret", PRIVATE)
+def test_no_message_content_in_log_or_user_text(secret):
+    for exc in (RuntimeError(f"failed with {secret}"),
+                status_error(401, "invalid_api_key", f"Invalid API Key {secret}"),
+                ValueError(secret)):
+        out, line = capture(lambda: A.log_ai_error("architect_chat", GROQ, exc))
+        assert secret not in line and secret not in out
+        assert out == A.USER_ERROR_MESSAGE
+
+
+@pytest.mark.parametrize("code", ["has spaces gsk_abcdefghijklmnop1234", "x" * 200, "UPPER_CASE_KEY", 42, None, ""])
+def test_free_text_or_odd_codes_are_dropped(code):
+    exc = RuntimeError("boom")
+    exc.code = code
+    assert A.describe_error(exc)["provider_code"] is None
+
+
+def test_code_read_from_body_when_attribute_missing():
+    exc = RuntimeError("boom")
+    exc.body = {"error": {"code": "rate_limit_exceeded", "message": "secret gsk_abcdefghijklmnop1234"}}
+    assert A.describe_error(exc)["provider_code"] == "rate_limit_exceeded"
+
+
+def test_status_and_finish_reason_are_type_checked():
+    exc = RuntimeError("boom")
+    exc.status_code = "401 gsk_abcdefghijklmnop1234"
+    exc.finish_reason = "length gsk_abcdefghijklmnop1234"
+    d = A.describe_error(exc)
+    assert d["http_status"] is None and d["finish_reason"] is None
+
+
+def test_empty_response_logs_finish_reason():
+    c = FakeClient(GROQ.base_url, content="", finish_reason="length")
+    with pytest.raises(A.EmptyAIResponse) as info:
+        A.chat(c, MSGS, max_tokens=700, temperature=0.8, task="midi_advice")
+    _, line = capture(lambda: A.log_ai_error("midi_advice", c, info.value))
+    assert "error_class=EmptyAIResponse" in line and "finish_reason=length" in line
+
+
+def test_log_line_has_exactly_the_controlled_fields():
+    exc = status_error(429, "rate_limit_exceeded", "slow down, private prompt text here")
+    _, line = capture(lambda: A.log_ai_error("midi_advice", GROQ, exc))
+    assert ("AI call failed: task=midi_advice provider=groq model=openai/gpt-oss-120b "
+            "error_class=APIStatusError http_status=429 provider_code=rate_limit_exceeded "
+            "finish_reason=None") in line
+    assert "slow down" not in line and "private prompt" not in line
 
 
 def test_log_ai_error_without_client():
-    assert A.log_ai_error("architect_chat", None, RuntimeError("no client")) == "RuntimeError: no client"
+    out, line = capture(lambda: A.log_ai_error("architect_chat", None, RuntimeError("no client")))
+    assert "provider=none" in line and "no client" not in line and out == A.USER_ERROR_MESSAGE
 
 
 # ── Parsers (loaded from main.py source, unchanged) ──

@@ -1435,7 +1435,7 @@ with st.sidebar:
                     client = get_openai_client()
                     reply = chat_with_architect(user_input, client)
                 except Exception as e:
-                    reply = f"Sorry, I couldn't reach the AI: {ai_client.log_ai_error('architect_chat', client, e)}"
+                    reply = f"Sorry, I couldn't reach the AI. {ai_client.log_ai_error('architect_chat', client, e)}"
             st.markdown(reply)
 
         st.session_state.chat_messages.append({"role": "assistant", "content": reply})
