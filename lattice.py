@@ -140,30 +140,49 @@ def pc_weights(notes: list[Note], start: float = 0.0, end: float = math.inf) -> 
     return w
 
 
-def detect_triad(weights: list[float]) -> tuple[int, str] | None:
-    """Best-matching major or minor triad for one window, or None."""
+def detect_triad(weights: list[float], bass: int | None = None) -> tuple[int, str] | None:
+    """Estimated underlying major or minor triad for one window, or None.
+
+    An estimate, not a chord identification. Each candidate triad needs every tone to hold
+    at least CHORD_TONE_MIN_SHARE of the window. Candidates rank by:
+      1. total weight of their three tones;
+      2. on an exact tie, the triad whose root is the bass (lowest-sounding) pitch class;
+      3. then the root's own weight (the former root bonus), then a fixed order.
+    So root-position Am7 (A C E G, equal weights) reads Am, but an inverted Am7 with C in
+    the bass reads C: inversions and ambiguous extended chords are known limitations.
+    Suspended and diminished chords have no major/minor triad and return None.
+    """
     total = sum(weights)
     if total <= 0:
         return None
-    best, best_score = None, 0.0
+    tol = 1e-9 * total
+    best_key, best = None, None
     for root in range(12):
         for quality, ivs in TRIADS.items():
             tones = [(root + iv) % 12 for iv in ivs]
-            if all(weights[t] >= CHORD_TONE_MIN_SHARE * total for t in tones):
-                score = sum(weights[t] for t in tones) + 0.01 * weights[root]
-                if score > best_score:
-                    best, best_score = (root, quality), score
+            if not all(weights[t] >= CHORD_TONE_MIN_SHARE * total for t in tones):
+                continue
+            base = sum(weights[t] for t in tones)
+            key = (round(base / tol) if tol else base, root == bass, weights[root], -root, quality == 'major')
+            if best_key is None or key > best_key:
+                best_key, best = key, (root, quality)
     return best
 
 
+def bass_pc(notes: list[Note], start: float = 0.0, end: float = math.inf) -> int | None:
+    """Pitch class of the lowest note sounding between start and end."""
+    pitches = [n.pitch for n in notes if min(n.end, end) - max(n.start, start) > 0]
+    return min(pitches) % 12 if pitches else None
+
+
 def progression(m: MidiNotes) -> list[tuple[int, str]]:
-    """One triad per bar (1-bar windows), repeats collapsed, bars with no triad skipped."""
+    """One estimated triad per bar (1-bar windows), repeats collapsed, bars with no triad skipped."""
     edges = list(m.bars) + [m.end]
     out: list[tuple[int, str]] = []
     for s, e in zip(edges, edges[1:]):
         if e <= s:
             continue
-        t = detect_triad(pc_weights(m.notes, s, e))
+        t = detect_triad(pc_weights(m.notes, s, e), bass_pc(m.notes, s, e))
         if t and (not out or out[-1] != t):
             out.append(t)
     return out
@@ -206,11 +225,14 @@ def nearest_pair(p: int, q: int, tonic: int) -> tuple[tuple[int, int], tuple[int
 SCALE = 56          # px per grid unit
 MARGIN = 40
 R = 17              # node radius
-MAX_PATH = 24       # progression steps drawn
+MAX_PATH = 24       # chord entries drawn (23 transitions)
 
 C_BG, C_NODE, C_EDGE = '#0f172a', '#1e1b4b', '#312e81'
 C_NODE_SCALE, C_NODE_RUN = '#3b1d6e', '#5b21b6'   # solid fills so labels stay readable
 HEADER = 28         # px reserved above the grid for the key label
+# Narrowest on-screen width: keeps 13-unit note labels at >= 11 px (13 * 640 / 752 = 11.06).
+# Narrower screens scroll the lattice container sideways instead of shrinking it.
+MIN_WIDTH_PX = 640
 C_TEXT, C_QUIET = '#e2e8f0', '#64748b'
 C_KEY, C_CHORD, C_PATH, C_TENSION = '#a78bfa', '#60a5fa', '#fbbf24', '#f87171'
 
@@ -258,7 +280,7 @@ def render_svg(v: LatticeView) -> str:
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="100%" '
         f'role="img" aria-label="Harmonic lattice for {NOTES[v.tonic]} {v.mode}" '
-        f'style="background:{C_BG};border-radius:12px;font-family:sans-serif;">'
+        f'style="min-width:{MIN_WIDTH_PX}px;background:{C_BG};border-radius:12px;font-family:sans-serif;">'
     ]
 
     # Grid edges (fifths, major thirds, minor thirds)
@@ -359,7 +381,7 @@ def progression_strip(chords: list[tuple[int, str]], tonic: int) -> list[tuple[s
 
 
 def truncation_note(n_chords: int) -> str | None:
-    """Message when the path shows fewer chord changes than the file has, else None."""
+    """Message when the path shows fewer chords than the file has, else None. MAX_PATH counts chords, not transitions."""
     if n_chords > MAX_PATH:
-        return f"Showing the first {MAX_PATH} of {n_chords} chord changes."
+        return f"Showing the first {MAX_PATH} of {n_chords} chords."
     return None

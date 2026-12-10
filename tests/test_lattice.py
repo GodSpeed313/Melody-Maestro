@@ -152,7 +152,69 @@ def test_render_draws_only_given_tritones():
 # ── Path truncation ──
 
 def test_truncation_note_for_long_progressions():
-    chords = [(C, "major"), (G, "major")] * 15   # 30 chord changes
-    assert L.truncation_note(len(chords)) == "Showing the first 24 of 30 chord changes."
+    chords = [(C, "major"), (G, "major")] * 15   # 30 chord entries
+    assert L.truncation_note(len(chords)) == "Showing the first 24 of 30 chords."
     assert len(L.placed_chords(C, chords)) == 24
     assert L.truncation_note(24) is None
+
+
+# ── Estimated underlying triads (extended chords, bass tie-break) ──
+
+def one_bar(pitches, arpeggiate=False):
+    """A single 4/4 bar at 120 BPM; arpeggiate plays the notes one after another."""
+    if not arpeggiate:
+        return L.extract_notes(make_midi([pitches], drums=False))
+    pm = pretty_midi.PrettyMIDI(initial_tempo=120.0)
+    inst = pretty_midi.Instrument(program=0)
+    step = 2.0 / len(pitches)
+    for i, p in enumerate(pitches):
+        inst.notes.append(pretty_midi.Note(velocity=90, pitch=p, start=i * step, end=(i + 1) * step))
+    pm.instruments.append(inst)
+    buf = io.BytesIO()
+    pm.write(buf)
+    return L.extract_notes(buf.getvalue())
+
+
+@pytest.mark.parametrize("pitches,want", [
+    ([60, 64, 67], (C, "major")),            # C major
+    ([57, 60, 64], (A, "minor")),            # A minor
+    ([57, 60, 64, 67], (A, "minor")),        # Am7, root position: Am and C tie, bass A decides
+])
+def test_block_chords(pitches, want):
+    assert L.progression(one_bar(pitches)) == [want]
+
+
+def test_inverted_am7_reads_as_c_known_limitation():
+    # Am7 with C in the bass (C E G A): the same tie goes to C. Documented limitation, not a bug fix.
+    assert L.progression(one_bar([48, 64, 67, 69])) == [(C, "major")]
+
+
+def test_arpeggiated_triad_reads_as_its_chord():
+    assert L.progression(one_bar([60, 64, 67, 72], arpeggiate=True)) == [(C, "major")]
+
+
+@pytest.mark.parametrize("pitches", [
+    [60, 65, 67],          # Csus4
+    [60, 62, 67],          # Csus2
+    [59, 62, 65],          # B diminished
+])
+def test_suspended_and_diminished_draw_no_triangle(pitches):
+    assert L.progression(one_bar(pitches)) == []
+
+
+def test_bass_breaks_only_exact_ties():
+    w = [0.0] * 12
+    for pc_, x in ((A, 1.0), (C, 1.0), (E, 1.0), (G, 1.5)):   # G held longer: C triad outweighs Am
+        w[pc_] = x
+    assert L.detect_triad(w, bass=A) == (C, "major")
+
+
+def test_bass_pc_is_lowest_sounding_note():
+    notes = [L.Note(64, 0, 2), L.Note(45, 0, 2), L.Note(40, 3, 4)]
+    assert L.bass_pc(notes, 0, 2) == A
+
+
+def test_svg_keeps_readable_min_width():
+    svg = L.render_svg(L.LatticeView(tonic=C, mode="Major"))
+    assert f"min-width:{L.MIN_WIDTH_PX}px" in svg
+    assert 13 * L.MIN_WIDTH_PX / 752 >= 11   # note labels stay >= 11 px at the narrowest width

@@ -2254,7 +2254,9 @@ with tab3:
         show_path=_show_path, show_tension=_show_tension,
     )
     st.markdown(
-        f'<div style="margin:0.25rem 0 0.5rem 0;">{lattice.render_svg(_lat_view)}</div>',
+        # Narrow screens scroll the lattice sideways inside this box (labels stay >= 11 px)
+        f'<div class="lattice-scroll" style="margin:0.25rem 0 0.5rem 0;overflow-x:auto;'
+        f'-webkit-overflow-scrolling:touch;">{lattice.render_svg(_lat_view)}</div>',
         unsafe_allow_html=True,
     )
 
@@ -2289,12 +2291,14 @@ with tab3:
         if _trunc:
             st.caption(_trunc)
         st.caption(
-            "Chords are estimated per bar from the notes sounding in it (major/minor triads only). "
+            "Chords show the estimated underlying major/minor triad in each bar, not a full chord name: "
+            "7ths and added notes are reduced to a triad, ties go to the bass note, and inversions "
+            "can be misread. "
             "Numbers between chords = notes that change between chords (1 = two notes shared). "
             "Tritones are drawn only when both notes sound in the same bar."
         )
     else:
-        st.caption("No major or minor triads found bar by bar in this MIDI. Notes still show as heat.")
+        st.caption("No underlying major or minor triads found bar by bar in this MIDI. Notes still show as heat.")
 
     st.markdown(
         '<div class="footer-note">Theory tab updates automatically '
