@@ -14,3 +14,7 @@ dependencies = [
     "soundfile>=0.13.1",
     "streamlit>=1.55.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

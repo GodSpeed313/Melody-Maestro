@@ -8,6 +8,7 @@ import librosa
 import numpy as np
 import pretty_midi
 from openai import OpenAI
+import lattice
 from governance.runtime_resolver import (
     build_audio_session_state,
     build_midi_session_state,
@@ -1261,6 +1262,15 @@ def freq_bar_html(label, pct, css_class):
     )
 
 
+@st.cache_data(show_spinner=False)
+def _lattice_from_midi(midi_bytes: bytes):
+    """Pitch-class weights and 1-bar triad progression for the Harmonic Lattice (cached per file)."""
+    notes = lattice.extract_notes(midi_bytes)
+    if not notes.notes:
+        return None, []
+    return lattice.pc_weights(notes.notes), lattice.progression(notes)
+
+
 def _progression_to_midi_bytes(chords_seq: list, bpm: float = 120.0) -> bytes:
     import io
     bpm = max(float(bpm), 20.0)  # pretty_midi divides by tempo — guard against 0
@@ -1814,6 +1824,7 @@ with tab2:
                 "filename":        midi_file.name,
                 "genre":           selected_genre,
                 "midi_data":       midi_data,
+                "midi_bytes":      midi_file.getvalue(),
                 "advice":          midi_advice,
                 "resolver_result": midi_resolver_result,
                 "genre_result":    midi_genre_result,
@@ -2193,6 +2204,71 @@ with tab3:
                 mime="audio/midi",
                 key=f"midi_dl_{_tsig}_{selected_genre}_{_safe_name}",
             )
+
+    # ── Harmonic Lattice ──────────────────────────────────────────────────────
+    st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
+    st.markdown("#### ⬡ Harmonic Lattice")
+    st.caption(
+        "Your key, notes and chords on a note grid: → is a fifth, ↗ a major third, "
+        "↘ a minor third. Major chords are up-triangles, minor chords down-triangles."
+    )
+
+    _lat_weights, _lat_chords = None, []
+    _lat_bytes = (st.session_state.midi_analysis or {}).get("midi_bytes")
+    if _lat_bytes:
+        try:
+            _lat_weights, _lat_chords = _lattice_from_midi(_lat_bytes)
+        except Exception:
+            _lat_weights, _lat_chords = None, []
+    _lat_has_midi = _lat_weights is not None
+
+    # Key confidence only applies when the key came from audio and was not overridden
+    _lat_conf = None
+    if (st.session_state.analysis and (t_root, t_mode) == (auto_root, auto_mode)
+            and detected_from == st.session_state.analysis.get("filename", "audio")):
+        _lat_conf = (st.session_state.analysis.get("metrics") or {}).get("key_confidence")
+
+    _lc = st.columns(5)
+    _show_key = _lc[0].toggle("Key", value=True, key="lat_key")
+    _show_heat = _lc[1].toggle("Note heat", value=True, key="lat_heat", disabled=not _lat_has_midi)
+    _show_chords = _lc[2].toggle("Chords", value=True, key="lat_chords", disabled=not _lat_has_midi)
+    _show_path = _lc[3].toggle("Path", value=True, key="lat_path", disabled=not _lat_has_midi)
+    _show_tension = _lc[4].toggle("Tritones", value=True, key="lat_tension", disabled=not _lat_has_midi)
+
+    _lat_view = lattice.LatticeView(
+        tonic=_NOTES.index(t_root), mode=t_mode, confidence=_lat_conf,
+        weights=_lat_weights, chords=_lat_chords,
+        show_key=_show_key, show_heat=_show_heat, show_chords=_show_chords,
+        show_path=_show_path, show_tension=_show_tension,
+    )
+    st.markdown(
+        f'<div style="margin:0.25rem 0 0.5rem 0;">{lattice.render_svg(_lat_view)}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if not _lat_has_midi:
+        st.caption("Upload a MIDI file in the MIDI tab to add note heat, chords, the progression path and tritones.")
+    elif _lat_chords:
+        _strip = lattice.progression_strip(_lat_chords, _NOTES.index(t_root))
+        _strip_parts = []
+        for _i, (_name, _steps) in enumerate(_strip):
+            if _steps is not None:
+                _col = {1: '#34d399', 2: '#fbbf24', 3: '#f87171'}[_steps]
+                _strip_parts.append(
+                    f'<span style="color:{_col};font-size:0.7rem;margin:0 0.35rem;" '
+                    f'title="{_steps} note(s) change">→{_steps}</span>'
+                )
+            _strip_parts.append(
+                f'<span style="color:#e2e8f0;font-weight:700;">'
+                f'<span style="color:#fbbf24;font-size:0.7rem;">{_i + 1}</span> {_name}</span>'
+            )
+        st.markdown(
+            f'<div style="font-size:0.9rem;margin:0.2rem 0 0.6rem 0;">{"".join(_strip_parts)}</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption("Numbers between chords = notes that change: 1 is the smoothest move, 3 the biggest jump.")
+    else:
+        st.caption("No major or minor triads found bar by bar in this MIDI. Notes still show as heat.")
 
     st.markdown(
         '<div class="footer-note">Theory tab updates automatically '
