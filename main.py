@@ -1264,11 +1264,14 @@ def freq_bar_html(label, pct, css_class):
 
 @st.cache_data(show_spinner=False)
 def _lattice_from_midi(midi_bytes: bytes):
-    """Pitch-class weights and 1-bar triad progression for the Harmonic Lattice (cached per file)."""
+    """Pitch-class weights, 1-bar triad estimates and same-bar tritones for the lattice (cached per file).
+
+    Returns None when the file has no pitched notes. Read errors propagate to the caller.
+    """
     notes = lattice.extract_notes(midi_bytes)
     if not notes.notes:
-        return None, []
-    return lattice.pc_weights(notes.notes), lattice.progression(notes)
+        return None
+    return lattice.pc_weights(notes.notes), lattice.progression(notes), lattice.bar_tritones(notes)
 
 
 def _progression_to_midi_bytes(chords_seq: list, bpm: float = 120.0) -> bytes:
@@ -2213,14 +2216,23 @@ with tab3:
         "↘ a minor third. Major chords are up-triangles, minor chords down-triangles."
     )
 
-    _lat_weights, _lat_chords = None, []
+    # Lattice data from MIDI. Three states besides success: no MIDI, read failed, no pitched notes.
+    _lat_weights, _lat_chords, _lat_tritones = None, [], []
+    _lat_status = "none"
+    _lat_error = ""
     _lat_bytes = (st.session_state.midi_analysis or {}).get("midi_bytes")
     if _lat_bytes:
         try:
-            _lat_weights, _lat_chords = _lattice_from_midi(_lat_bytes)
-        except Exception:
-            _lat_weights, _lat_chords = None, []
-    _lat_has_midi = _lat_weights is not None
+            _lat_data = _lattice_from_midi(_lat_bytes)
+        except Exception as e:
+            _lat_status, _lat_error = "error", str(e) or type(e).__name__
+        else:
+            if _lat_data is None:
+                _lat_status = "no_pitched"
+            else:
+                _lat_weights, _lat_chords, _lat_tritones = _lat_data
+                _lat_status = "ok"
+    _lat_has_midi = _lat_status == "ok"
 
     # Key confidence only applies when the key came from audio and was not overridden
     _lat_conf = None
@@ -2237,7 +2249,7 @@ with tab3:
 
     _lat_view = lattice.LatticeView(
         tonic=_NOTES.index(t_root), mode=t_mode, confidence=_lat_conf,
-        weights=_lat_weights, chords=_lat_chords,
+        weights=_lat_weights, chords=_lat_chords, tritones=_lat_tritones,
         show_key=_show_key, show_heat=_show_heat, show_chords=_show_chords,
         show_path=_show_path, show_tension=_show_tension,
     )
@@ -2246,7 +2258,14 @@ with tab3:
         unsafe_allow_html=True,
     )
 
-    if not _lat_has_midi:
+    if _lat_status == "error":
+        st.warning(
+            f"Couldn't read this MIDI file for the lattice ({_lat_error}). "
+            "The key layer still works; the rest of the app is unaffected."
+        )
+    elif _lat_status == "no_pitched":
+        st.caption("This MIDI has no pitched notes (drum tracks only), so only the key layer shows.")
+    elif _lat_status == "none":
         st.caption("Upload a MIDI file in the MIDI tab to add note heat, chords, the progression path and tritones.")
     elif _lat_chords:
         _strip = lattice.progression_strip(_lat_chords, _NOTES.index(t_root))
@@ -2266,7 +2285,14 @@ with tab3:
             f'<div style="font-size:0.9rem;margin:0.2rem 0 0.6rem 0;">{"".join(_strip_parts)}</div>',
             unsafe_allow_html=True,
         )
-        st.caption("Numbers between chords = notes that change: 1 is the smoothest move, 3 the biggest jump.")
+        _trunc = lattice.truncation_note(len(_lat_chords))
+        if _trunc:
+            st.caption(_trunc)
+        st.caption(
+            "Chords are estimated per bar from the notes sounding in it (major/minor triads only). "
+            "Numbers between chords = notes that change between chords (1 = two notes shared). "
+            "Tritones are drawn only when both notes sound in the same bar."
+        )
     else:
         st.caption("No major or minor triads found bar by bar in this MIDI. Notes still show as heat.")
 

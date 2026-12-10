@@ -174,6 +174,21 @@ def tritone_pairs(present: set[int]) -> list[tuple[int, int]]:
     return [(p, p + 6) for p in range(6) if p in present and p + 6 in present]
 
 
+def bar_tritones(m: MidiNotes) -> list[tuple[int, int]]:
+    """Tritone pairs whose two notes both sound within the same 1-bar window.
+
+    Uses the same windows as chord detection, so an F in bar 1 and a B in bar 4 are not linked.
+    """
+    edges = list(m.bars) + [m.end]
+    found: set[tuple[int, int]] = set()
+    for s, e in zip(edges, edges[1:]):
+        if e <= s:
+            continue
+        w = pc_weights(m.notes, s, e)
+        found.update(tritone_pairs({i for i, x in enumerate(w) if x > 0}))
+    return sorted(found)
+
+
 def nearest_pair(p: int, q: int, tonic: int) -> tuple[tuple[int, int], tuple[int, int]]:
     """The closest two nodes in the window holding pitch classes p and q."""
     ps = [(a, b) for a, b, x in nodes(tonic) if x == p]
@@ -207,6 +222,7 @@ class LatticeView:
     confidence: float | None = None
     weights: list[float] | None = None
     chords: list[tuple[int, str]] = field(default_factory=list)
+    tritones: list[tuple[int, int]] = field(default_factory=list)   # from bar_tritones()
     show_key: bool = True
     show_heat: bool = True
     show_chords: bool = True
@@ -293,9 +309,8 @@ def render_svg(v: LatticeView) -> str:
                      f'font-weight="700" fill="{C_TEXT}" pointer-events="none">{NOTES[p]}</text>')
 
     # Tension axes (on top of the nodes, trimmed to their edges)
-    if v.show_tension and v.weights:
-        present = {i for i, w in enumerate(v.weights) if w > 0}
-        for p, q in tritone_pairs(present):
+    if v.show_tension:
+        for p, q in v.tritones:
             (xa, ya), (xb, yb) = (P(*n) for n in nearest_pair(p, q, v.tonic))
             length = math.hypot(xb - xa, yb - ya) or 1.0
             ux, uy = (xb - xa) / length, (yb - ya) / length
@@ -328,10 +343,11 @@ def render_svg(v: LatticeView) -> str:
 
 
 def progression_strip(chords: list[tuple[int, str]], tonic: int) -> list[tuple[str, int | None]]:
-    """Chord names in order, each with how many notes changed from the previous chord.
+    """Chord names in order, each with how many pitch classes changed from the previous chord.
 
-    1 = the triangles share an edge (smooth voice-leading), 2 = one shared note, 3 = none.
-    None for the first chord.
+    1 = two shared notes (the triangles share an edge), 2 = one shared note, 3 = none.
+    None for the first chord. This counts common tones only; it ignores register and
+    which voice moves where, so it is a measure of harmonic similarity, not voice-leading.
     """
     out: list[tuple[str, int | None]] = []
     prev: set[int] | None = None
@@ -340,3 +356,10 @@ def progression_strip(chords: list[tuple[int, str]], tonic: int) -> list[tuple[s
         out.append((chord_name(root, q), None if prev is None else 3 - len(prev & tones)))
         prev = tones
     return out
+
+
+def truncation_note(n_chords: int) -> str | None:
+    """Message when the path shows fewer chord changes than the file has, else None."""
+    if n_chords > MAX_PATH:
+        return f"Showing the first {MAX_PATH} of {n_chords} chord changes."
+    return None

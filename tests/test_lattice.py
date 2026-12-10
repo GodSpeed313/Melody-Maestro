@@ -104,6 +104,18 @@ def test_diatonic_tritone_in_c_major_is_b_f():
     assert L.tritone_pairs(L.scale_pcs(C, "Major")) == [(F, B)]
 
 
+def test_tritone_in_different_bars_is_not_linked():
+    # F alone in bar 1, B alone in bar 2: never sound in the same bar
+    m = L.extract_notes(make_midi([[65], [71]], drums=False))
+    assert L.bar_tritones(m) == []
+
+
+def test_tritone_in_same_bar_is_linked():
+    # F and B in the same bar (B diminished: B D F)
+    m = L.extract_notes(make_midi([[71, 74, 77]], drums=False))
+    assert L.bar_tritones(m) == [(F, B)]
+
+
 def test_tritone_pair_nodes_are_six_apart():
     u, v = L.nearest_pair(F, B, C)
     assert {L.pc(*u, C), L.pc(*v, C)} == {F, B}
@@ -115,7 +127,8 @@ def test_render_is_deterministic_and_complete():
     midi = make_midi([[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]])
     m = L.extract_notes(midi)
     view = L.LatticeView(tonic=C, mode="Major", confidence=0.82,
-                         weights=L.pc_weights(m.notes), chords=L.progression(m))
+                         weights=L.pc_weights(m.notes), chords=L.progression(m),
+                         tritones=L.bar_tritones(m))
     a, b = L.render_svg(view), L.render_svg(view)
     assert a == b
     assert a.startswith("<svg") and a.endswith("</svg>")
@@ -128,3 +141,18 @@ def test_audio_only_shows_key_layer_only():
     svg = L.render_svg(L.LatticeView(tonic=A, mode="Minor", confidence=0.6))
     assert "<polygon" not in svg and "Tritone" not in svg
     assert "A Minor" in svg
+
+
+def test_render_draws_only_given_tritones():
+    base = dict(tonic=C, mode="Major", weights=[1.0] * 12)
+    assert "Tritone" not in L.render_svg(L.LatticeView(**base))
+    assert L.render_svg(L.LatticeView(**base, tritones=[(F, B)])).count("<title>Tritone") == 1
+
+
+# ── Path truncation ──
+
+def test_truncation_note_for_long_progressions():
+    chords = [(C, "major"), (G, "major")] * 15   # 30 chord changes
+    assert L.truncation_note(len(chords)) == "Showing the first 24 of 30 chord changes."
+    assert len(L.placed_chords(C, chords)) == 24
+    assert L.truncation_note(24) is None
