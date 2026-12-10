@@ -37,3 +37,6 @@ Thumbs.db
 
 # Governance runtime output
 governance_log.csv
+
+# Letta agent session files (local only)
+.letta/

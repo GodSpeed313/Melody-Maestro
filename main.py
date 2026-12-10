@@ -8,6 +8,7 @@ import librosa
 import numpy as np
 import pretty_midi
 from openai import OpenAI
+import lattice
 from governance.runtime_resolver import (
     build_audio_session_state,
     build_midi_session_state,
@@ -752,6 +753,15 @@ def get_openai_client():
     st.stop()
 
 
+GROQ_MODEL = "llama-3.3-70b-versatile"
+OPENAI_MODEL = "gpt-4o"
+
+
+def _model_for(client: OpenAI) -> str:
+    """Pick the model that matches the client's provider (Groq default, OpenAI fallback)."""
+    return GROQ_MODEL if "groq.com" in str(client.base_url) else OPENAI_MODEL
+
+
 # ── Audio analysis ──────────────────────────────────────────────────────────────
 def analyze_audio(file_bytes: bytes, filename: str):
     suffix = ".wav" if filename.lower().endswith(".wav") else ".mp3"
@@ -759,8 +769,10 @@ def analyze_audio(file_bytes: bytes, filename: str):
         tmp.write(file_bytes)
         tmp_path = tmp.name
 
-    y, sr = librosa.load(tmp_path, sr=None, mono=True)
-    os.unlink(tmp_path)
+    try:
+        y, sr = librosa.load(tmp_path, sr=None, mono=True)
+    finally:
+        os.unlink(tmp_path)
 
     # BPM
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
@@ -809,8 +821,10 @@ def analyze_midi(file_bytes: bytes):
         tmp.write(file_bytes)
         tmp_path = tmp.name
 
-    midi = pretty_midi.PrettyMIDI(tmp_path)
-    os.unlink(tmp_path)
+    try:
+        midi = pretty_midi.PrettyMIDI(tmp_path)
+    finally:
+        os.unlink(tmp_path)
 
     # Tempo — use the first tempo change if available
     tempo_change_times, tempos = midi.get_tempo_changes()
@@ -835,7 +849,9 @@ def analyze_midi(file_bytes: bytes):
             "is_drum": inst.is_drum,
             "note_count": note_count,
         })
-        all_pitches.extend(n.pitch for n in inst.notes)
+        # Drum-track note numbers name drum sounds, not pitches — keep them out of the range
+        if not inst.is_drum:
+            all_pitches.extend(n.pitch for n in inst.notes)
 
     # Pitch range across all instruments
     pitch_min = int(min(all_pitches)) if all_pitches else 0
@@ -892,7 +908,7 @@ def get_advice(bpm: float, key: str, client: OpenAI, genre: str = "Rap", resolve
         "<specific mix advice for the BPM/key>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -970,7 +986,7 @@ def get_beat_grade(bpm: float, key: str, metrics: dict, client: OpenAI, genre: s
     )
 
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -1084,7 +1100,7 @@ def get_midi_advice(midi_data: dict, client: OpenAI, genre: str = "Rap", resolve
         "<specific mix advice for the BPM/key/instruments>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -1128,7 +1144,7 @@ def chat_with_architect(user_message: str, client: OpenAI):
     messages.append({"role": "user", "content": user_message})
 
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=_model_for(client),
         timeout=25,
         messages=messages,
         max_tokens=600,
@@ -1244,6 +1260,18 @@ def freq_bar_html(label, pct, css_class):
         f'<div class="freq-bar-fill {css_class}" style="width:{min(pct, 100)}%"></div>'
         f'</div>'
     )
+
+
+@st.cache_data(show_spinner=False)
+def _lattice_from_midi(midi_bytes: bytes):
+    """Pitch-class weights, 1-bar triad estimates and same-bar tritones for the lattice (cached per file).
+
+    Returns None when the file has no pitched notes. Read errors propagate to the caller.
+    """
+    notes = lattice.extract_notes(midi_bytes)
+    if not notes.notes:
+        return None
+    return lattice.pc_weights(notes.notes), lattice.progression(notes), lattice.bar_tritones(notes)
 
 
 def _progression_to_midi_bytes(chords_seq: list, bpm: float = 120.0) -> bytes:
@@ -1799,6 +1827,7 @@ with tab2:
                 "filename":        midi_file.name,
                 "genre":           selected_genre,
                 "midi_data":       midi_data,
+                "midi_bytes":      midi_file.getvalue(),
                 "advice":          midi_advice,
                 "resolver_result": midi_resolver_result,
                 "genre_result":    midi_genre_result,
@@ -2178,6 +2207,98 @@ with tab3:
                 mime="audio/midi",
                 key=f"midi_dl_{_tsig}_{selected_genre}_{_safe_name}",
             )
+
+    # ── Harmonic Lattice ──────────────────────────────────────────────────────
+    st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
+    st.markdown("#### ⬡ Harmonic Lattice")
+    st.caption(
+        "Your key, notes and chords on a note grid: → is a fifth, ↗ a major third, "
+        "↘ a minor third. Major chords are up-triangles, minor chords down-triangles."
+    )
+
+    # Lattice data from MIDI. Three states besides success: no MIDI, read failed, no pitched notes.
+    _lat_weights, _lat_chords, _lat_tritones = None, [], []
+    _lat_status = "none"
+    _lat_error = ""
+    _lat_bytes = (st.session_state.midi_analysis or {}).get("midi_bytes")
+    if _lat_bytes:
+        try:
+            _lat_data = _lattice_from_midi(_lat_bytes)
+        except Exception as e:
+            _lat_status, _lat_error = "error", str(e) or type(e).__name__
+        else:
+            if _lat_data is None:
+                _lat_status = "no_pitched"
+            else:
+                _lat_weights, _lat_chords, _lat_tritones = _lat_data
+                _lat_status = "ok"
+    _lat_has_midi = _lat_status == "ok"
+
+    # Key confidence only applies when the key came from audio and was not overridden
+    _lat_conf = None
+    if (st.session_state.analysis and (t_root, t_mode) == (auto_root, auto_mode)
+            and detected_from == st.session_state.analysis.get("filename", "audio")):
+        _lat_conf = (st.session_state.analysis.get("metrics") or {}).get("key_confidence")
+
+    _lc = st.columns(5)
+    _show_key = _lc[0].toggle("Key", value=True, key="lat_key")
+    _show_heat = _lc[1].toggle("Note heat", value=True, key="lat_heat", disabled=not _lat_has_midi)
+    _show_chords = _lc[2].toggle("Chords", value=True, key="lat_chords", disabled=not _lat_has_midi)
+    _show_path = _lc[3].toggle("Path", value=True, key="lat_path", disabled=not _lat_has_midi)
+    _show_tension = _lc[4].toggle("Tritones", value=True, key="lat_tension", disabled=not _lat_has_midi)
+
+    _lat_view = lattice.LatticeView(
+        tonic=_NOTES.index(t_root), mode=t_mode, confidence=_lat_conf,
+        weights=_lat_weights, chords=_lat_chords, tritones=_lat_tritones,
+        show_key=_show_key, show_heat=_show_heat, show_chords=_show_chords,
+        show_path=_show_path, show_tension=_show_tension,
+    )
+    st.markdown(
+        # Narrow screens scroll the lattice sideways inside this box (labels stay >= 11 px)
+        f'<div class="lattice-scroll" style="margin:0.25rem 0 0.5rem 0;overflow-x:auto;'
+        f'-webkit-overflow-scrolling:touch;">{lattice.render_svg(_lat_view)}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if _lat_status == "error":
+        st.warning(
+            f"Couldn't read this MIDI file for the lattice ({_lat_error}). "
+            "The key layer still works; the rest of the app is unaffected."
+        )
+    elif _lat_status == "no_pitched":
+        st.caption("This MIDI has no pitched notes (drum tracks only), so only the key layer shows.")
+    elif _lat_status == "none":
+        st.caption("Upload a MIDI file in the MIDI tab to add note heat, chords, the progression path and tritones.")
+    elif _lat_chords:
+        _strip = lattice.progression_strip(_lat_chords, _NOTES.index(t_root))
+        _strip_parts = []
+        for _i, (_name, _steps) in enumerate(_strip):
+            if _steps is not None:
+                _col = {1: '#34d399', 2: '#fbbf24', 3: '#f87171'}[_steps]
+                _strip_parts.append(
+                    f'<span style="color:{_col};font-size:0.7rem;margin:0 0.35rem;" '
+                    f'title="{_steps} note(s) change">→{_steps}</span>'
+                )
+            _strip_parts.append(
+                f'<span style="color:#e2e8f0;font-weight:700;">'
+                f'<span style="color:#fbbf24;font-size:0.7rem;">{_i + 1}</span> {_name}</span>'
+            )
+        st.markdown(
+            f'<div style="font-size:0.9rem;margin:0.2rem 0 0.6rem 0;">{"".join(_strip_parts)}</div>',
+            unsafe_allow_html=True,
+        )
+        _trunc = lattice.truncation_note(len(_lat_chords))
+        if _trunc:
+            st.caption(_trunc)
+        st.caption(
+            "Chords show the estimated underlying major/minor triad in each bar, not a full chord name: "
+            "7ths and added notes are reduced to a triad, ties go to the bass note, and inversions "
+            "can be misread. "
+            "Numbers between chords = notes that change between chords (1 = two notes shared). "
+            "Tritones are drawn only when both notes sound in the same bar."
+        )
+    else:
+        st.caption("No underlying major or minor triads found bar by bar in this MIDI. Notes still show as heat.")
 
     st.markdown(
         '<div class="footer-note">Theory tab updates automatically '
