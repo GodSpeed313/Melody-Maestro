@@ -1,6 +1,7 @@
 import os
 import tempfile
 import datetime
+import time
 from dotenv import load_dotenv
 import streamlit as st
 import streamlit.components.v1 as components
@@ -9,6 +10,7 @@ import numpy as np
 import pretty_midi
 from openai import OpenAI
 import lattice
+import ai_client
 from governance.runtime_resolver import (
     build_audio_session_state,
     build_midi_session_state,
@@ -746,20 +748,11 @@ def get_openai_client():
     groq_key = os.environ.get("GROQ_API_KEY")
     openai_key = os.environ.get("OPENAI_API_KEY")
     if groq_key:
-        return OpenAI(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
+        return OpenAI(api_key=groq_key, base_url=ai_client.GROQ_BASE_URL)
     if openai_key:
         return OpenAI(api_key=openai_key)
     st.error("No API key found. Add GROQ_API_KEY or OPENAI_API_KEY to your .env file.")
     st.stop()
-
-
-GROQ_MODEL = "llama-3.3-70b-versatile"
-OPENAI_MODEL = "gpt-4o"
-
-
-def _model_for(client: OpenAI) -> str:
-    """Pick the model that matches the client's provider (Groq default, OpenAI fallback)."""
-    return GROQ_MODEL if "groq.com" in str(client.base_url) else OPENAI_MODEL
 
 
 # ── Audio analysis ──────────────────────────────────────────────────────────────
@@ -907,17 +900,14 @@ def get_advice(bpm: float, key: str, client: OpenAI, genre: str = "Rap", resolve
         "MOVE 3 — MIX:\n"
         "<specific mix advice for the BPM/key>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
-    response = client.chat.completions.create(
-        model=_model_for(client),
-        timeout=25,
-        messages=[
+    return ai_client.chat(
+        client,
+        [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=700,
-        temperature=0.85,
+        max_tokens=700, temperature=0.85, task="three_move_advice",
     )
-    return response.choices[0].message.content.strip()
 
 
 def parse_moves(advice_text: str):
@@ -985,17 +975,14 @@ def get_beat_grade(bpm: float, key: str, metrics: dict, client: OpenAI, genre: s
         "Give a concrete fix using FL Studio tools.>"
     )
 
-    response = client.chat.completions.create(
-        model=_model_for(client),
-        timeout=25,
-        messages=[
+    return ai_client.chat(
+        client,
+        [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=700,
-        temperature=0.8,
+        max_tokens=700, temperature=0.8, task="executive_producer_audit",
     )
-    return response.choices[0].message.content.strip()
 
 
 def parse_beat_grade(raw: str):
@@ -1099,17 +1086,14 @@ def get_midi_advice(midi_data: dict, client: OpenAI, genre: str = "Rap", resolve
         "MOVE 3 — MIX:\n"
         "<specific mix advice for the BPM/key/instruments>. Plugin: <FL Studio stock plugin name> — <how to use it>"
     )
-    response = client.chat.completions.create(
-        model=_model_for(client),
-        timeout=25,
-        messages=[
+    return ai_client.chat(
+        client,
+        [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=700,
-        temperature=0.85,
+        max_tokens=700, temperature=0.85, task="midi_advice",
     )
-    return response.choices[0].message.content.strip()
 
 
 # ── Chat function ───────────────────────────────────────────────────────────────
@@ -1143,14 +1127,7 @@ def chat_with_architect(user_message: str, client: OpenAI):
         messages.append({"role": msg["role"], "content": msg["content"]})
     messages.append({"role": "user", "content": user_message})
 
-    response = client.chat.completions.create(
-        model=_model_for(client),
-        timeout=25,
-        messages=messages,
-        max_tokens=600,
-        temperature=0.8,
-    )
-    return response.choices[0].message.content.strip()
+    return ai_client.chat(client, messages, max_tokens=600, temperature=0.8, task="architect_chat")
 
 
 # ── Style tracker helpers ────────────────────────────────────────────────────────
@@ -1262,16 +1239,26 @@ def freq_bar_html(label, pct, css_class):
     )
 
 
+_perf_log = ai_client.get_logger("melody_maestro.perf")
+
+
 @st.cache_data(show_spinner=False)
 def _lattice_from_midi(midi_bytes: bytes):
     """Pitch-class weights, 1-bar triad estimates and same-bar tritones for the lattice (cached per file).
 
     Returns None when the file has no pitched notes. Read errors propagate to the caller.
     """
+    t0 = time.perf_counter()
     notes = lattice.extract_notes(midi_bytes)
     if not notes.notes:
         return None
-    return lattice.pc_weights(notes.notes), lattice.progression(notes), lattice.bar_tritones(notes)
+    result = lattice.pc_weights(notes.notes), lattice.progression(notes), lattice.bar_tritones(notes)
+    # Logged only on a cache miss, so each line is a real uncached measurement
+    _perf_log.info(
+        "lattice computed (uncached): %.1f ms, %d notes, %d bars, %d chords",
+        (time.perf_counter() - t0) * 1000, len(notes.notes), len(notes.bars), len(result[1]),
+    )
+    return result
 
 
 def _progression_to_midi_bytes(chords_seq: list, bpm: float = 120.0) -> bytes:
@@ -1443,11 +1430,12 @@ with st.sidebar:
 
         with st.chat_message("assistant"):
             with st.spinner(""):
+                client = None
                 try:
                     client = get_openai_client()
                     reply = chat_with_architect(user_input, client)
                 except Exception as e:
-                    reply = f"Sorry, I couldn't reach the AI: {e}"
+                    reply = f"Sorry, I couldn't reach the AI. {ai_client.log_ai_error('architect_chat', client, e)}"
             st.markdown(reply)
 
         st.session_state.chat_messages.append({"role": "assistant", "content": reply})
@@ -1509,7 +1497,8 @@ with tab1:
                         bpm, key, client, genre=selected_genre,
                         resolver_injection=_combined_injection,
                     )
-                except Exception:
+                except Exception as e:
+                    ai_client.log_ai_error("three_move_advice", client, e)
                     st.session_state.analysis = {
                         "filename": uploaded.name,
                         "genre": selected_genre,
@@ -1525,7 +1514,8 @@ with tab1:
             with st.spinner("Running Executive Producer Audit…"):
                 try:
                     beat_grade_raw = get_beat_grade(bpm, key, metrics, client, genre=selected_genre)
-                except Exception:
+                except Exception as e:
+                    ai_client.log_ai_error("executive_producer_audit", client, e)
                     beat_grade_raw = ""
 
             st.session_state.analysis = {
@@ -1813,7 +1803,9 @@ with tab2:
                 midi_resolver_result["injection_text"],
             ]))
 
+            midi_ai_error = False
             with st.spinner("The Architect is writing your Three Moves…"):
+                client = None
                 try:
                     client = get_openai_client()
                     midi_advice = get_midi_advice(
@@ -1821,7 +1813,9 @@ with tab2:
                         resolver_injection=_midi_combined_injection,
                     )
                 except Exception as e:
+                    ai_client.log_ai_error("midi_advice", client, e)
                     midi_advice = ""
+                    midi_ai_error = True
 
             st.session_state.midi_analysis = {
                 "filename":        midi_file.name,
@@ -1829,6 +1823,7 @@ with tab2:
                 "midi_data":       midi_data,
                 "midi_bytes":      midi_file.getvalue(),
                 "advice":          midi_advice,
+                "ai_error":        midi_ai_error,
                 "resolver_result": midi_resolver_result,
                 "genre_result":    midi_genre_result,
                 "analyzed_at":     datetime.datetime.now(),
@@ -1916,6 +1911,11 @@ with tab2:
             st.info("No instrument tracks found in this MIDI file.")
 
         # ── Three-Move advice ────────────────────────────────────────────────
+        if m.get("ai_error"):
+            st.warning(
+                "⚠️ The AI service is temporarily unavailable, so there's no Three-Move advice "
+                "for this file. The MIDI analysis above is unaffected. Click **Re-analyze** to try again."
+            )
         if advice:
             st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
             midi_genre = m.get("genre", "")
@@ -2310,7 +2310,7 @@ with tab3:
 # ── Footer ──────────────────────────────────────────────────────────────────────
 st.markdown("""
 <div class="footer-note">
-    The Architect · Powered by librosa + Groq (llama-3.3-70b) · Three-Move Rule · Executive Producer Audit
+    The Architect · Powered by librosa + Groq · Three-Move Rule · Executive Producer Audit
 </div>
 """, unsafe_allow_html=True)
 
